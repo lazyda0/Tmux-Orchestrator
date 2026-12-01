@@ -65,24 +65,20 @@ tmux new-session -d -s $PROJECT_NAME -c "$PROJECT_PATH"
 
 ### 3. Set Up Standard Windows
 ```bash
-# Window 0: Claude Agent
-tmux rename-window -t $PROJECT_NAME:0 "Claude-Agent"
+# Window 0: Shell
+tmux rename-window -t $PROJECT_NAME:0 "Shell"
 
-# Window 1: Shell
-tmux new-window -t $PROJECT_NAME -n "Shell" -c "$PROJECT_PATH"
-
-# Window 2: Dev Server (will start app here)
+# Dev Server (will start app here)
 tmux new-window -t $PROJECT_NAME -n "Dev-Server" -c "$PROJECT_PATH"
 ```
 
-### 4. Brief the Claude Agent
+### 4. Deploy and Brief the Claude Agent
+Use the managed lifecycle so startup is verified rather than relying on a fixed sleep. This creates a new `Claude-Agent` window in the existing session, launches the default `claude` command, registers stable IDs, waits for readiness, and only then delivers the briefing:
 ```bash
-# Start Claude first
-tmux send-keys -t $PROJECT_NAME:0 "claude" Enter
-sleep 5  # Wait for Claude to start
-
-# Then use the messaging script for the briefing
-./send-claude-message.sh $PROJECT_NAME:0 "You are responsible for the $PROJECT_NAME codebase. Your duties include:
+python3 orchestrator.py deploy-agent "$PROJECT_NAME" \
+  --name "Claude-Agent" --cwd "$PROJECT_PATH" \
+  --role project-manager --project "$PROJECT_NAME" \
+  --briefing "You are responsible for the $PROJECT_NAME codebase. Your duties include:
 1. Getting the application running
 2. Checking GitHub issues for priorities
 3. Working on highest priority tasks
@@ -93,8 +89,9 @@ First, analyze the project to understand:
 - How to start the development server
 - What the main purpose of the application is
 
-Then start the dev server in window 2 (Dev-Server) and begin working on priority issues."
+Then start the dev server in the Dev-Server window and begin working on priority issues."
 ```
+Save the printed `agent-...` ID for future messages and schedules. For readiness markers, custom commands, and failure handling, see **Agent Lifecycle Management**.
 
 ### 5. Project Type Detection (Agent Should Do This)
 The agent should check for:
@@ -116,13 +113,13 @@ test -f go.mod
 Based on project type, the agent should start the appropriate server in window 2:
 ```bash
 # For Next.js/Node projects
-tmux send-keys -t $PROJECT_NAME:2 "npm install && npm run dev" Enter
+tmux send-keys -t $PROJECT_NAME:Dev-Server "npm install && npm run dev" Enter
 
 # For Python/FastAPI
-tmux send-keys -t $PROJECT_NAME:2 "source venv/bin/activate && uvicorn app.main:app --reload" Enter
+tmux send-keys -t $PROJECT_NAME:Dev-Server "source venv/bin/activate && uvicorn app.main:app --reload" Enter
 
 # For Django
-tmux send-keys -t $PROJECT_NAME:2 "source venv/bin/activate && python manage.py runserver" Enter
+tmux send-keys -t $PROJECT_NAME:Dev-Server "source venv/bin/activate && python manage.py runserver" Enter
 ```
 
 ### 7. Check GitHub Issues (Agent Should Do This)
@@ -141,13 +138,13 @@ ls -la | grep -E "(TODO|ROADMAP|TASKS)"
 The orchestrator should:
 ```bash
 # Check agent status periodically
-tmux capture-pane -t $PROJECT_NAME:0 -p | tail -30
+tmux capture-pane -t $PROJECT_NAME:Claude-Agent -p | tail -30
 
 # Check if dev server started successfully
-tmux capture-pane -t $PROJECT_NAME:2 -p | tail -20
+tmux capture-pane -t $PROJECT_NAME:Dev-Server -p | tail -20
 
 # Monitor for errors
-tmux capture-pane -t $PROJECT_NAME:2 -p | grep -i error
+tmux capture-pane -t $PROJECT_NAME:Dev-Server -p | grep -i error
 ```
 
 ### Example: Starting "Task Templates" Project
@@ -159,14 +156,15 @@ ls -la ~/Projects/ | grep -i task
 # 2. Create session
 tmux new-session -d -s task-templates -c "$HOME/Projects/task-templates"
 
-# 3. Set up windows
-tmux rename-window -t task-templates:0 "Claude-Agent"
-tmux new-window -t task-templates -n "Shell" -c "$HOME/Projects/task-templates"
+# 3. Set up shell and dev-server windows
+tmux rename-window -t task-templates:0 "Shell"
 tmux new-window -t task-templates -n "Dev-Server" -c "$HOME/Projects/task-templates"
 
-# 4. Start Claude and brief
-tmux send-keys -t task-templates:0 "claude" Enter
-# ... (briefing as above)
+# 4. Deploy Claude and deliver the briefing after readiness
+python3 orchestrator.py deploy-agent task-templates \
+  --name "Claude-Agent" --cwd "$HOME/Projects/task-templates" \
+  --role project-manager --project task-templates \
+  --briefing "You are the Project Manager for task-templates. Analyze the project, check priorities, start the dev server in Dev-Server, and report your plan."
 ```
 
 ### Important Notes
@@ -190,23 +188,18 @@ tmux list-windows -t [session] -F "#{window_index}: #{window_name}"
 tmux capture-pane -t [session]:0 -p | tail -50
 ```
 
-### 2. Create PM Window
+### 2. Get the Project Path
 ```bash
-# Get project path from existing window
+# Get project path from an existing window
 PROJECT_PATH=$(tmux display-message -t [session]:0 -p '#{pane_current_path}')
-
-# Create new window for PM
-tmux new-window -t [session] -n "Project-Manager" -c "$PROJECT_PATH"
 ```
 
-### 3. Start and Brief the PM
+### 3. Deploy and Brief the PM
+`deploy-agent` creates the `Project-Manager` window, starts `claude`, registers its stable identity, waits for the ready marker, and then sends this briefing:
 ```bash
-# Start Claude
-tmux send-keys -t [session]:[PM-window] "claude" Enter
-sleep 5
-
-# Send PM-specific briefing
-./send-claude-message.sh [session]:[PM-window] "You are the Project Manager for this project. Your responsibilities:
+python3 orchestrator.py deploy-agent [session] \
+  --name "Project-Manager" --cwd "$PROJECT_PATH" \
+  --role project-manager --briefing "You are the Project Manager for this project. Your responsibilities:
 
 1. **Quality Standards**: Maintain exceptionally high standards. No shortcuts, no compromises.
 2. **Verification**: Test everything. Trust but verify all work.
@@ -223,6 +216,7 @@ Key Principles:
 
 First, analyze the project and existing team members, then introduce yourself to the developer in window 0."
 ```
+Save the printed agent ID. If readiness or briefing delivery fails, inspect the error and `list-agents`; do not create a second PM window.
 
 ### 4. PM Introduction Protocol
 The PM should:
@@ -436,43 +430,159 @@ test -f requirements.txt && echo "Python project"
 **Large Project**: Lead + 2 Devs + PM + QA + DevOps
 
 ### 3. Deploy Team
-Create session and deploy all agents with specific briefings for their roles.
+Create the session first, then deploy each agent into that existing session with a unique name, explicit cwd, role-specific briefing, and the desired restart policy:
+```bash
+python3 orchestrator.py deploy-agent [session] --name Project-Manager \
+  --cwd "$PROJECT_PATH" --role project-manager --project [project] \
+  --briefing "Coordinate the team, enforce quality, and report blockers."
+python3 orchestrator.py deploy-agent [session] --name Developer-1 \
+  --cwd "$PROJECT_PATH" --role developer --project [project] \
+  --briefing "Implement assigned tasks and keep the PM informed." \
+  --restart on-failure --max-restarts 3
+```
+Repeat with distinct names for QA, DevOps, or additional developers. Use the printed stable agent IDs for assignments and check-ins; do not manually pre-create the same windows.
 
 ---
 
 ## Agent Lifecycle Management
 
-*When to read: creating temporary agents or retiring an agent (always before killing a window).*
+*When to read: deploying a managed agent, restarting a stopped process, retiring an agent, or before killing any registered agent window.*
 
-### Creating Temporary Agents
-For specific tasks (code review, bug fix):
+Use `deploy-agent` / `restart-agent` / `retire-agent` for managed lifecycles. `register-agent` remains useful for an already-running external agent, but registration alone does not record launch metadata and therefore does not make that agent restartable.
+
+### Deploy and verify readiness
+
+The session is the name of an **existing** tmux session. Deployment creates a detached window, registers its stable IDs, launches the process, and waits for readiness before sending optional work:
+
 ```bash
-# Create with clear temporary designation
-tmux new-window -t [session] -n "TEMP-CodeReview"
+python3 orchestrator.py deploy-agent frontend \
+  --name frontend-dev --cwd "$HOME/Projects/web" \
+  --role developer --project web \
+  --briefing "Own frontend development; inspect the project and propose a plan." \
+  --restart on-failure --max-restarts 3
 ```
 
-### Ending Agents Properly
+Save the printed `agent-...` ID and use it for subsequent messaging, scheduling, task, restart, and retirement operations. Deployment validates all of the following **before creating a window**:
+
+- `--name` is non-empty, no window with that exact name exists in the target session, and no non-retired registered agent anywhere in the registry has that name. A retired agent's name may be reused.
+- `--cwd` resolves to an existing directory. It is stored as the agent's working directory and used for later restarts.
+- `--ready-pattern` is a valid Python regular expression; `--ready-timeout` and `--max-restarts` are positive integers.
+- The launch command is non-empty and single-line. Newlines and carriage returns are rejected.
+
+The default command is `claude`. For another agent, provide one shell command line and a marker that its interface prints only when it can accept work:
+
 ```bash
-# 1. Capture complete conversation
-tmux capture-pane -t [session]:[window] -S - -E - > \
-  ./registry/logs/[session]_[role]_$(date +%Y%m%d_%H%M%S).log
+python3 orchestrator.py deploy-agent tools --name reviewer --cwd /existing/project \
+  --command 'my-agent --interactive' \
+  --ready-timeout 90 --ready-pattern '(?i)reviewer ready'
+```
 
-# 2. Create summary of work completed
-echo "=== Agent Summary ===" >> [logfile]
-echo "Tasks Completed:" >> [logfile]
-echo "Issues Encountered:" >> [logfile]
-echo "Handoff Notes:" >> [logfile]
+Readiness requires **both** a live non-shell pane process (`zsh`, `bash`, `sh`, and `fish` do not qualify) and a regex match in captured pane output. A shell prompt containing "Claude" is not enough. The default, case-insensitive pattern is:
 
-# 3. Close window
+```text
+(?i)(claude\s+code|welcome\s+to\s+claude|\?\s*for\s+shortcuts|accept\s+edits)
+```
+
+`--ready-timeout` is in seconds and defaults to 60. On deployment and ordinary restart, the orchestrator removes the echoed launch command from consideration and requires more regex matches than existed in the pre-launch baseline, so an old marker in scrollback is not reused. A timeout, early process exit, or dead pane makes deployment fail and marks an already-registered agent `degraded` with `last_error`; a failure transcript is saved when possible. If failure occurs before registration, the newly created pane is cleaned up. Lifecycle-token guards prevent a concurrent retirement from being overwritten by a late deployment result.
+
+After readiness, `--briefing` is delivered through the normal verified-message path. `--task task-N` assigns an existing task with delivery enabled, and `--handoff` is passed to that assignment; the usual dependency and different-agent handoff rules apply. A briefing or assignment error returns nonzero even though the agent remains registered and `ready`. Do not respond by creating a duplicate window—inspect `list-agents`, the task, and the delivery error first.
+
+### Schema v3 lifecycle metadata
+
+Opening the database runs the additive migration to schema version 3. In addition to stable identity and liveness fields, each agent row now has:
+
+| Field group | Metadata |
+|---|---|
+| Launch | `working_directory`, `launch_command`, `ready_pattern`, `ready_timeout_seconds` |
+| Lifecycle | `lifecycle_state`, `ready_at`, `started_at`, `stopped_at`, `last_error` |
+| Restart | `restart_policy`, `restart_attempts`, `max_restarts`, `restart_token`, `restart_claimed_at` |
+| Artifacts | `transcript_path`, `handoff_path` |
+
+Lifecycle states are `external` (ordinary `register-agent`), `deploying`, `ready`, `degraded`, `restarting`, and `retired`. Process state is tracked separately and can be `running`, `shell`, `dead`, `missing`, or `stopped`. `list-agents` shows the stored lifecycle, cwd, restart budget, ready timestamp, artifact paths, and last error; run `sync-agents` when current process/output evidence is needed. The restart token and claim timestamp are internal lease fields used to prevent duplicate concurrent restarts.
+
+### Restart manually or during recovery
+
+```bash
+python3 orchestrator.py restart-agent agent-0123456789ab
+python3 orchestrator.py restart-agent agent-0123456789ab --ready-timeout 90
+python3 orchestrator.py restart-agent agent-0123456789ab --reset
+```
+
+Manual restart works for either restart policy, but not for `external` agents without launch metadata or for retired agents. It has these semantics:
+
+- If the registered process is already running, the command reports `active`, succeeds, and does not launch a duplicate.
+- A stopped shell is reused; a dead pane is respawned with the stored cwd. The stored command and ready pattern are reused, while `--ready-timeout` overrides only the wait duration for this attempt.
+- Stable `pane_id`/`window_id` addressing is authoritative. Normal sync may adopt the sole unowned pane in the stable window, but a missing or ambiguous stable target fails with **no replacement window created** and no session/window/name guess.
+- Each actual restart claim increments `restart_attempts`, including an attempt that later fails. At `max_restarts` (default 3), further attempts require `--reset`. Resetting the counter does not itself force a restart if the agent is already running.
+- Once ready after an actual restart, the agent receives a recovery briefing listing its active tasks and directing it to inspect their saved specs rather than repeat completed work. A delivery failure returns nonzero after the process has restarted. Completing an expired claim for an already-running process does not resend this briefing.
+- Ordinary restart readiness establishes a pre-launch marker baseline and ignores the echoed launch command, just like initial deployment. Recovery can also complete an expired restart lease for an already-running process without consuming another restart attempt or launching a duplicate.
+
+`python3 orchestrator.py recover` performs schedule recovery **and** scans agents with `restart_policy='on-failure'` in `ready`, `degraded`, or `restarting` state. Already running agents and recent restart leases count as active; stopped eligible agents are restarted within their remaining budgets. Exhausted budgets and failed restarts make recovery return nonzero. Agents using the default `--restart never`, retired agents, and external agents are not automatically restarted. There is no separate always-running watcher: recovery runs at orchestrator startup, through installed recovery hooks, or when explicitly invoked. A sleeping or powered-off host cannot restart anything until recovery next runs.
+
+### Retire with durable artifacts and explicit work disposition
+
+```bash
+# Reassign active work to a different running, non-retired agent.
+python3 orchestrator.py retire-agent agent-0123456789ab \
+  --handoff "Login UI is committed on feature/login; validation and QA remain." \
+  --reassign-to agent-fedcba098765
+
+# Without a destination, fail active work and cancel its future delivery.
+python3 orchestrator.py retire-agent agent-0123456789ab \
+  --handoff "Stopped before validation; see the transcript and task specs."
+```
+
+Retirement first syncs the source and captures its complete transcript. A missing/unavailable source aborts retirement unless `--force` is supplied. The destination, if any, must be different, non-retired, and currently running a non-shell process; this check does not rerun its ready regex. A non-empty `--handoff` is mandatory if the source has tasks in `assigned`, `ack`, `in-progress`, or `review` state, with or without reassignment. `--force` bypasses only the live-source requirement, not artifact writing, handoff validation, or destination validation.
+
+Artifacts are stored under `<database-parent>/agent_logs/<agent_id>/`, normally `registry/agent_logs/<agent_id>/`. Filenames include a UTC timestamp, random token, and `transcript.log` or `handoff.md` kind. Each file is written to a temporary file, flushed and fsynced, atomically renamed, then read back and SHA-256-checked. **Verified artifact** therefore means the local file passed its integrity check, not that an agent acknowledged the handoff. Retirement refuses to proceed if artifact creation fails.
+
+The Markdown handoff records agent identity, role/project, target, cwd, the supplied summary, and snapshots of active task specs, acceptance criteria, branch/worktree, and prior handoffs. With `--force`, the transcript artifact and handoff explicitly record why live transcript content was unavailable. The final paths are saved on the agent row and printed by `retire-agent`/`list-agents`.
+
+After artifacts are durable, the source is synced again, the destination is rechecked, and the live source pane is closed **before** work is resolved. A close failure aborts before task/schedule changes, leaves the source non-retired, and can be retried. The final transaction rereads the source, destination, and current active tasks: tasks completed or moved during artifact I/O are not overwritten, newly active work is included, and a retired/stopped destination aborts reassignment. Task creation, assignment, and registered scheduling also revalidate the destination's lifecycle inside their write transactions, so work cannot be committed to an agent after retirement. If a late abort occurs after the source was closed, the source becomes `degraded`/`stopped` with its work still owned by the source; retry retirement after choosing a valid destination. Work is then resolved as follows:
+
+| Item | With `--reassign-to` | Without a destination |
+|---|---|---|
+| Active tasks (`assigned`, `ack`, `in-progress`, `review`) | Move to the destination, return to `assigned`, clear old ACK state, store the handoff, add a `reassigned` event, and deliver fresh assignments | Become `failed`, retain the handoff summary, and add status events |
+| Source `pending` schedules | Move their `agent_id` and current target to the destination | Cancel and stop their pending workers |
+| Source `firing` schedules | Cancel; in-flight delivery is not reassigned | Cancel |
+| Destination's existing `pending` schedules | Cancel to avoid duplicate pending schedules at the destination | Not applicable |
+| Done/failed tasks and terminal schedule history | Unchanged | Unchanged |
+
+Assignment delivery happens after retirement is committed. If it fails, the reassignment and artifacts remain saved and the command returns nonzero for diagnosis. Source pane closure has already succeeded by this point.
+
+By default, retirement kills the source **pane** before work resolution; its window disappears only if this was its last pane. `--keep-window` is permitted only with no active tasks, so a preserved process cannot continue work that was reassigned or failed. It leaves the pane/window and running process in place and preserves the observed process state rather than claiming it was stopped. Retiring an already retired agent is idempotent and retries pane closure if the pane still exists.
+
+Retirement disables automatic restart and clears restart claims. Retired rows are skipped by registered-agent synchronization, registered health checks, and recovery, and registered destinations reject messages, schedules, and task assignments to them. Health still lists all raw tmux panes, so a preserved `--keep-window` pane can receive generic dead/idle warnings even though it is no longer evaluated as a registered agent.
+
+### Manual fallback for external, unmanaged windows
+
+The lower-level recipe remains useful for a shell or external agent that was never registered. Do **not** substitute it for `retire-agent` on a managed/registered agent, because raw capture and `kill-window` do not resolve tasks, schedules, or lifecycle metadata:
+
+```bash
+# 1. Capture the complete conversation.
+mkdir -p ./registry/logs
+LOGFILE="./registry/logs/[session]_[role]_$(date +%Y%m%d_%H%M%S).log"
+tmux capture-pane -t [session]:[window] -S - -E - > "$LOGFILE"
+
+# 2. Append a human summary before closing the external window.
+{
+  echo "=== Agent Summary ==="
+  echo "Tasks Completed:"
+  echo "Issues Encountered:"
+  echo "Handoff Notes:"
+} >> "$LOGFILE"
+
+# 3. Close only after confirming the log is usable.
 tmux kill-window -t [session]:[window]
 ```
 
 ### Agent Logging Structure
 ```
 ./registry/
-├── orchestrator.db  # Schedules, agents, tasks, message audit, heartbeats (managed by orchestrator.py)
-├── logs/            # Agent conversation logs
-└── notes/           # Orchestrator notes and summaries
+├── orchestrator.db          # Schema v3: schedules, agents/lifecycle, tasks, audit, heartbeats
+├── agent_logs/<agent_id>/   # Integrity-verified managed transcripts and handoffs
+├── logs/                    # Optional manual logs for external/unmanaged windows
+└── notes/                   # Orchestrator notes and summaries
 ```
 
 ---
@@ -579,6 +689,7 @@ tmux send-keys -t session:window Enter
    ```
 
 ### Window Creation Workflow
+Use `deploy-agent` for a managed Claude/agent window so it also gets stable registration, readiness checks, and optional recovery. The lower-level workflow below remains useful for shell, development-server, and other unmanaged utility windows:
 ```bash
 # 1. Create window with correct directory
 tmux new-window -t session -n "descriptive-name" -c "/path/to/project"
@@ -618,14 +729,13 @@ When a command fails:
 All messaging goes through `./send-claude-message.sh <target> "message"`. It handles timing, types text literally, adds a short visible unique verification marker, and logs to the audit table. `verified` means the marker was observed in the pane, not that Claude acknowledged or acted on the message; audit outcomes are `verified`, `failed`, and `unverified`. Automatic retry is limited to failures before tmux accepts input; after `Enter`, an uncertain result is never automatically resubmitted. Common patterns:
 
 ### 1. Starting Claude and Initial Briefing
+For a new managed agent, combine window creation, stable registration, launch readiness, and the initial briefing:
 ```bash
-# Start Claude first
-tmux send-keys -t project:0 "claude" Enter
-sleep 5
-
-# Then use the script for the briefing
-./send-claude-message.sh project:0 "You are responsible for the frontend codebase. Please start by analyzing the current project structure and identifying any immediate issues."
+python3 orchestrator.py deploy-agent project --name frontend \
+  --cwd /path/to/frontend --role developer --project frontend \
+  --briefing "You are responsible for the frontend codebase. Please start by analyzing the current project structure and identifying any immediate issues."
 ```
+The default command is `claude`; the briefing is sent only after the non-shell process and ready regex checks pass. For an already-running external agent, use `./send-claude-message.sh <target> "briefing"` instead.
 
 ### 2. Cross-Agent Coordination
 ```bash

@@ -55,6 +55,17 @@ python3 orchestrator.py show-task task-1
 ```
 Registration stores stable `pane_id`/`window_id`; use the printed `agent_id` for messaging, scheduling, and task operations. Sync refreshes renamed targets and adopts a replacement pane only when the stable window has a single pane not owned by another registered agent; a missing registered agent never falls back to a similar name. The normal task flow is `new -> assigned -> ack -> in-progress -> review -> done`, with `failed` and review rework handled as described in the playbook. ACK only with exact standalone `ACK task-N`. Dependencies must be `done` before assignment, and changing agents requires `--handoff`. Delivery verification is not an ACK. See [Agent and Task Registry](docs/playbook.md#agent-and-task-registry) for selectors, liveness timestamps, transitions, deliveries, and events.
 
+### Managed agent lifecycle
+```bash
+python3 orchestrator.py deploy-agent <existing-session> --name <name> --cwd <existing-dir> \
+  [--role developer] [--project my-app] [--briefing "..."] [--task task-1 --handoff "..."] \
+  [--restart on-failure] [--max-restarts 3]
+python3 orchestrator.py restart-agent <agent_id> [--ready-timeout 60] [--reset]
+python3 orchestrator.py retire-agent <agent_id> [--handoff "..."] [--reassign-to <agent_id>] \
+  [--keep-window] [--force]
+```
+`deploy-agent` creates and registers a uniquely named window, launches `claude` by default (or a custom single-line `--command`), and reports `ready` only after a non-shell process is running and its ready regex matches. `recover` restarts stopped `--restart on-failure` agents in their stable pane/window, within the restart budget; it never creates a replacement window for a missing stable ID. `retire-agent` first saves integrity-verified transcript/handoff artifacts under `registry/agent_logs/<agent_id>/`, then reassigns or fails active work and cancels or moves its schedules. Retired agents are rejected for delivery and excluded from registered-agent sync, health, and recovery. See [Agent Lifecycle Management](docs/playbook.md#agent-lifecycle-management) for validation, readiness, reassignment, and window-preservation details.
+
 ### Health & diagnostics
 ```bash
 python3 orchestrator.py snapshot   # compact text snapshot of all sessions/windows
@@ -65,7 +76,7 @@ A heartbeat records outbound delivery activity, not agent liveness. `install-hoo
 
 For isolated tests, override `TMUX_ORCHESTRATOR_DB` and `TMUX_ORCHESTRATOR_TMUX_SOCKET` instead of using the production database and tmux socket.
 
-SQLite persists schedules and audit state, but a sleeping or powered-off host runs no jobs. Run `recover` after restart to process overdue schedules and re-arm future ones. Detaching from tmux leaves its server running; shutting down the host does not.
+SQLite persists schedules, agents, tasks, and audit state, but a sleeping or powered-off host runs no jobs. Run `recover` after restart to process overdue schedules, re-arm future ones, and restart eligible `on-failure` agents. Detaching from tmux leaves its server running; shutting down the host does not.
 
 ## 🚨 Critical Self-Scheduling Protocol — MANDATORY STARTUP CHECK
 

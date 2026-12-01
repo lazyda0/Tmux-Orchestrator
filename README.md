@@ -218,6 +218,54 @@ We now use the `send-claude-message.sh` script for all agent communication:
 
 The script handles timing, literal input, and delivery verification automatically. Every message carries a short, visible, unique verification marker. A `verified` audit outcome means that marker was observed in the pane—not that Claude sent an ACK or completed the task. Audit outcomes are `verified`, `failed`, and `unverified`. Automatic retry is limited to failures before tmux accepts input; after `Enter`, an uncertain result is not resubmitted because the instruction may already be executing.
 
+### Managed Agent Lifecycle
+
+Use `deploy-agent` for new managed agents instead of manually creating a window, starting Claude, and guessing a startup delay. The target tmux session and working directory must already exist, and the window name must be unique in that session. An active registered agent name must also be globally unique; names belonging only to retired agents can be reused.
+
+```bash
+python3 orchestrator.py deploy-agent frontend \
+  --name frontend-dev --cwd "$HOME/Projects/web" \
+  --role developer --project web \
+  --briefing "Own the frontend tasks. Review the project and report your plan." \
+  --restart on-failure --max-restarts 3
+
+# Use the agent-... ID printed by deploy-agent or list-agents.
+AGENT_ID=agent-0123456789ab
+python3 orchestrator.py list-agents
+```
+
+The default launch command is `claude`. Deployment becomes `ready` only when the pane is running a non-shell process **and** a readiness regex matches; deployment and ordinary restart require a new match beyond the pre-launch output baseline. The default timeout is 60 seconds. Override either setting for another interactive agent with a single-line command and a Python regular expression:
+
+```bash
+python3 orchestrator.py deploy-agent tools --name reviewer --cwd /existing/project \
+  --command 'my-agent --interactive' \
+  --ready-timeout 90 --ready-pattern '(?i)reviewer ready'
+```
+
+`--task task-N` assigns an existing task after the agent is ready and sends the assignment; `--handoff` supplies the assignment's handoff summary. `--briefing` is also sent only after readiness. A briefing or assignment delivery can fail after the agent is already registered and ready, so inspect the reported error rather than deploying a duplicate.
+
+Restart a stopped managed agent explicitly, or let `recover` handle agents deployed with `--restart on-failure`:
+
+```bash
+python3 orchestrator.py restart-agent "$AGENT_ID" --ready-timeout 90
+# After the configured restart budget is exhausted, explicitly reset it before retrying.
+python3 orchestrator.py restart-agent "$AGENT_ID" --reset
+```
+
+Recovery uses the stored command, working directory, readiness settings, and stable tmux IDs. It restarts in the same registered pane/window (including the registry's unambiguous single-pane adoption rule), never a matching name or a newly created replacement window. The default restart policy is `never`, and the default budget is three attempts. `recover` is also what processes and re-arms schedules; it is not a continuously running process monitor.
+
+Retirement saves artifacts before changing ownership or closing anything:
+
+```bash
+python3 orchestrator.py retire-agent "$AGENT_ID" \
+  --handoff "Implementation is on feature/login; validation and QA remain." \
+  --reassign-to agent-fedcba098765
+```
+
+The full transcript and Markdown handoff are atomically written and SHA-256-verified under `registry/agent_logs/<agent_id>/` by default, and their paths are stored in the registry. With `--reassign-to`, active tasks return to `assigned` for the running destination and pending schedules move to it. Without a destination, active tasks become `failed` and pending/firing schedules are cancelled. A non-empty `--handoff` is required whenever active tasks are involved. By default retirement kills the source pane **before** resolving its work; close failure leaves task ownership unchanged and can be retried. `--keep-window` is allowed only when no active tasks exist and leaves the pane/process in place. `--force` permits retirement when the source pane is missing and saves an explicit unavailable-transcript artifact instead.
+
+Retired agents cannot receive messages, schedules, or task assignments and are skipped by registered-agent sync, health checks, and recovery. A pane preserved with `--keep-window` can still appear in health's generic tmux pane listing. See the [lifecycle playbook](docs/playbook.md#agent-lifecycle-management) for schema v3 metadata, all validation rules, schedule edge cases, and manual logging for external agents.
+
 ### Persistent Agents and Tasks
 
 Register each agent once, then use its generated `agent_id` instead of a window name for messaging, scheduling, and assignments:
@@ -290,11 +338,11 @@ echo "Current window: $CURRENT_WINDOW"
 python3 orchestrator.py list
 ```
 
-Never create a real schedule just to test startup. Hook installation appends idempotently and preserves existing user hooks. Recovery fires overdue schedules and re-arms future ones.
+Never create a real schedule just to test startup. Hook installation appends idempotently and preserves existing user hooks. Recovery fires overdue schedules, re-arms future ones, and restarts eligible stopped `on-failure` agents within their configured budgets.
 
 ### Persistence Limits and Test Isolation
 
-Schedules, registered agents, tasks, deliveries/events, and audit history are stored in the local SQLite database at `registry/orchestrator.db`. A sleeping or powered-off host cannot run jobs; missed work is handled by `recover` after restart. Detaching from tmux leaves the tmux server and its processes running, unlike host shutdown.
+Schedules, registered agents and lifecycle metadata, tasks, deliveries/events, and audit history are stored in the local SQLite database at `registry/orchestrator.db`. Managed-agent transcripts and handoffs are stored separately under `registry/agent_logs/`. A sleeping or powered-off host cannot run jobs; missed work is handled by `recover` after restart. Detaching from tmux leaves the tmux server and its processes running, unlike host shutdown.
 
 For isolated tests, set `TMUX_ORCHESTRATOR_DB` to a temporary database path and `TMUX_ORCHESTRATOR_TMUX_SOCKET` to an isolated tmux socket.
 
@@ -305,13 +353,19 @@ For isolated tests, set `TMUX_ORCHESTRATOR_DB` to a temporary database path and 
 # Start orchestrator
 tmux new-session -s orchestrator
 
-# Create project managers for each project
-tmux new-window -n frontend-pm
-tmux new-window -n backend-pm  
-tmux new-window -n mobile-pm
+# From another shell, deploy managed PMs into that existing session.
+# Each project path must exist and each agent/window name must be unique.
+python3 orchestrator.py deploy-agent orchestrator --name frontend-pm \
+  --cwd "$HOME/Projects/frontend" --role project-manager --project frontend \
+  --briefing "Coordinate frontend work and report cross-project blockers."
+python3 orchestrator.py deploy-agent orchestrator --name backend-pm \
+  --cwd "$HOME/Projects/backend" --role project-manager --project backend \
+  --briefing "Coordinate backend work and report cross-project blockers."
+python3 orchestrator.py deploy-agent orchestrator --name mobile-pm \
+  --cwd "$HOME/Projects/mobile" --role project-manager --project mobile \
+  --briefing "Coordinate mobile work and report cross-project blockers."
 
-# Each PM manages their own engineers
-# Orchestrator coordinates between PMs
+# Each PM manages their own engineers; the orchestrator coordinates between PMs.
 ```
 
 ### Cross-Project Intelligence
@@ -324,7 +378,7 @@ The orchestrator can share insights between projects:
 
 - `send-claude-message.sh` - Agent messaging with delivery verification
 - `schedule_with_note.sh` - Self-scheduling functionality
-- `orchestrator.py` - Reliability layer: persistent schedules, agent/task registry, message audit, heartbeats, health checks (stdlib-only, SQLite)
+- `orchestrator.py` - Reliability layer: persistent schedules, managed agent lifecycle, agent/task registry, message audit, heartbeats, and health checks (stdlib-only, SQLite)
 - `tmux_utils.py` - Tmux inspection utilities
 - `CLAUDE.md` - Agent behavior instructions (core protocol)
 - `docs/playbook.md` - Detailed recipes, loaded on demand
