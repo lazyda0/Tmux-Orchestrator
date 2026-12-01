@@ -78,6 +78,22 @@ CREATE TABLE IF NOT EXISTS agents (
   last_observed_output_at TEXT,
   last_ack_at TEXT,
   output_hash TEXT,
+  lifecycle_state TEXT NOT NULL DEFAULT 'external',
+  working_directory TEXT,
+  launch_command TEXT,
+  ready_pattern TEXT,
+  ready_timeout_seconds INTEGER NOT NULL DEFAULT 60,
+  ready_at TEXT,
+  started_at TEXT,
+  stopped_at TEXT,
+  transcript_path TEXT,
+  handoff_path TEXT,
+  restart_policy TEXT NOT NULL DEFAULT 'never',
+  restart_attempts INTEGER NOT NULL DEFAULT 0,
+  max_restarts INTEGER NOT NULL DEFAULT 3,
+  restart_token TEXT,
+  restart_claimed_at TEXT,
+  last_error TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -138,13 +154,36 @@ MESSAGE_COLUMNS = {
     "agent_id": "TEXT",
     "task_id": "INTEGER",
 }
-SCHEMA_VERSION = 2
+AGENT_COLUMNS = {
+    "lifecycle_state": "TEXT NOT NULL DEFAULT 'external'",
+    "working_directory": "TEXT",
+    "launch_command": "TEXT",
+    "ready_pattern": "TEXT",
+    "ready_timeout_seconds": "INTEGER NOT NULL DEFAULT 60",
+    "ready_at": "TEXT",
+    "started_at": "TEXT",
+    "stopped_at": "TEXT",
+    "transcript_path": "TEXT",
+    "handoff_path": "TEXT",
+    "restart_policy": "TEXT NOT NULL DEFAULT 'never'",
+    "restart_attempts": "INTEGER NOT NULL DEFAULT 0",
+    "max_restarts": "INTEGER NOT NULL DEFAULT 3",
+    "restart_token": "TEXT",
+    "restart_claimed_at": "TEXT",
+    "last_error": "TEXT",
+}
+SCHEMA_VERSION = 3
 HEARTBEAT_STALE_MINUTES = 45
 SHELL_COMMANDS = {"zsh", "bash", "sh", "fish"}
 TMUX_TIMEOUT_SECONDS = 5
 VERIFY_TIMEOUT_SECONDS = 2.0
 VERIFY_INTERVAL_SECONDS = 0.1
 CLAIM_LEASE_SECONDS = 300
+AGENT_RESTART_LEASE_SECONDS = 120
+DEFAULT_READY_TIMEOUT_SECONDS = 60
+DEFAULT_READY_PATTERN = (
+    r"(?i)(claude\s+code|welcome\s+to\s+claude|\?\s*for\s+shortcuts|accept\s+edits)"
+)
 MAX_FIRE_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = {1: 30, 2: 120}
 FIELD_SEPARATOR = "\x1f"
@@ -256,6 +295,13 @@ def run_migrations(conn: sqlite3.Connection) -> None:
                         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             conn.execute("PRAGMA user_version = 2")
 
+        if version < 3:
+            existing = {row[1] for row in conn.execute("PRAGMA table_info(agents)")}
+            for name, definition in AGENT_COLUMNS.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE agents ADD COLUMN {name} {definition}")
+            conn.execute("PRAGMA user_version = 3")
+
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_schedules_status_due ON schedules(status, due_at)"
         )
@@ -267,6 +313,9 @@ def run_migrations(conn: sqlite3.Connection) -> None:
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_agents_window ON agents(window_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agents_lifecycle ON agents(lifecycle_state, restart_policy)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tasks_agent_status ON tasks(agent_id, status)"
@@ -506,6 +555,8 @@ def registered_destination(conn, selector: str) -> Tuple[str, Optional[str]]:
     agent = find_agent(conn, selector)
     if agent is None:
         return selector, None
+    if agent["lifecycle_state"] == "retired":
+        raise ValueError(f"Registered agent {agent['id']} is retired")
     info, _acks, error = sync_agent(conn, agent)
     conn.commit()  # never hold the registry write lock during delivery I/O
     if info is None:
@@ -605,6 +656,17 @@ def cmd_list_agents(_args) -> int:
                 f"last_outbound={row['last_outbound_at'] or '-'} "
                 f"last_output={row['last_observed_output_at'] or '-'} last_ack={row['last_ack_at'] or '-'}"
             )
+            print(
+                f"  lifecycle={row['lifecycle_state']} cwd={row['working_directory'] or '-'} "
+                f"restart={row['restart_policy']} attempts={row['restart_attempts']}/{row['max_restarts']} "
+                f"ready_at={row['ready_at'] or '-'}"
+            )
+            if row["transcript_path"] or row["handoff_path"]:
+                print(
+                    f"  transcript={row['transcript_path'] or '-'} handoff={row['handoff_path'] or '-'}"
+                )
+            if row["last_error"]:
+                print(f"  last_error={row['last_error']}")
         return 0
     finally:
         conn.close()
@@ -623,6 +685,9 @@ def cmd_sync_agents(args) -> int:
         else:
             rows = conn.execute("SELECT * FROM agents ORDER BY id").fetchall()
         for row in rows:
+            if row["lifecycle_state"] == "retired":
+                print(f"{row['id']}: retired; handoff={row['handoff_path'] or '-'}")
+                continue
             info, acknowledged, error = sync_agent(conn, row)
             conn.commit()  # release the write lock before the next pane's tmux I/O
             if info is None:
@@ -738,6 +803,9 @@ def cmd_create_task(args) -> int:
         if args.agent and agent is None:
             print(f"Error: unknown registered agent '{args.agent}'.", file=sys.stderr)
             return 1
+        if agent is not None and agent["lifecycle_state"] == "retired":
+            print(f"Error: agent {agent['id']} is retired.", file=sys.stderr)
+            return 1
         dependencies = [parse_task_id(value) for value in args.depends_on]
         if len(set(dependencies)) != len(dependencies):
             print("Error: duplicate task dependency.", file=sys.stderr)
@@ -751,6 +819,14 @@ def cmd_create_task(args) -> int:
         status = "assigned" if agent else "new"
         assignment_output = capture_agent_output(agent["pane_id"]) if agent else None
         conn.execute("BEGIN IMMEDIATE")
+        if agent is not None:
+            current_agent = conn.execute(
+                "SELECT lifecycle_state FROM agents WHERE id = ?", (agent["id"],)
+            ).fetchone()
+            if current_agent is None or current_agent["lifecycle_state"] == "retired":
+                conn.rollback()
+                print(f"Error: agent {agent['id']} was retired before task creation.", file=sys.stderr)
+                return 1
         cur = conn.execute(
             """INSERT INTO tasks
                (title, spec, acceptance_criteria, project, agent_id, status,
@@ -809,6 +885,9 @@ def cmd_assign_task(args) -> int:
         if agent is None:
             print(f"Error: unknown registered agent '{args.agent}'.", file=sys.stderr)
             return 1
+        if agent["lifecycle_state"] == "retired":
+            print(f"Error: agent {agent['id']} is retired.", file=sys.stderr)
+            return 1
         if task["status"] == "done":
             print("Error: a completed task cannot be reassigned.", file=sys.stderr)
             return 1
@@ -828,6 +907,13 @@ def cmd_assign_task(args) -> int:
         assigned_at = iso(now())
         baseline = task_ack_baseline(agent, task_id)
         conn.execute("BEGIN IMMEDIATE")
+        current_agent = conn.execute(
+            "SELECT lifecycle_state FROM agents WHERE id = ?", (agent["id"],)
+        ).fetchone()
+        if current_agent is None or current_agent["lifecycle_state"] == "retired":
+            conn.rollback()
+            print(f"Error: agent {agent['id']} was retired before assignment.", file=sys.stderr)
+            return 1
         updated = conn.execute(
             """UPDATE tasks SET agent_id = ?, status = 'assigned', updated_at = ?, assigned_at = ?,
                ack_at = NULL, completed_at = NULL, handoff_summary = ?, ack_baseline_count = ?
@@ -1080,6 +1166,9 @@ def cmd_schedule(args) -> int:
     agent = None
     try:
         agent = find_agent(conn, target)
+        if agent is not None and agent["lifecycle_state"] == "retired":
+            print(f"Error: registered agent {agent['id']} is retired.", file=sys.stderr)
+            return 1
         if agent is not None:
             info, _acks, error = sync_agent(conn, agent)
             if info is None:
@@ -1094,6 +1183,14 @@ def cmd_schedule(args) -> int:
 
         conn.commit()  # close any sync_agent update before the scheduling transaction
         conn.execute("BEGIN IMMEDIATE")
+        if agent is not None:
+            current_agent = conn.execute(
+                "SELECT lifecycle_state FROM agents WHERE id = ?", (agent["id"],)
+            ).fetchone()
+            if current_agent is None or current_agent["lifecycle_state"] == "retired":
+                conn.rollback()
+                print(f"Error: agent {agent['id']} was retired before scheduling.", file=sys.stderr)
+                return 1
         if agent is not None:
             stale = conn.execute(
                 "SELECT * FROM schedules WHERE agent_id = ? AND status = 'pending'",
@@ -1414,6 +1511,7 @@ def rearm_schedule(row: sqlite3.Row) -> str:
 
 
 def cmd_recover(_args) -> int:
+    agent_restarted, agent_active, agent_failures = recover_agents()
     stale = recover_stale_claims()
     conn = get_db()
     try:
@@ -1436,9 +1534,10 @@ def cmd_recover(_args) -> int:
             print(f"Recovered overdue schedule {row['id']} ({row['target']}: {row['note']})")
     print(
         f"Recover: {processed} overdue processed, {rearmed} re-armed, "
-        f"{active} already active, {stale} stale claims recovered."
+        f"{active} already active, {stale} stale claims recovered; "
+        f"agents: {agent_restarted} restarted, {agent_active} already active."
     )
-    return 1 if failures else 0
+    return 1 if failures or agent_failures else 0
 
 
 # --- messaging ---------------------------------------------------------------
@@ -1614,17 +1713,757 @@ def cmd_heartbeat(args) -> int:
     return 0
 
 
+# --- agent lifecycle ---------------------------------------------------------
+
+
+def write_verified_artifact(directory: Path, kind: str, extension: str, content: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = now().strftime("%Y%m%dT%H%M%SZ")
+    token = uuid.uuid4().hex[:8]
+    path = directory / f"{stamp}-{token}-{kind}.{extension}"
+    temporary = directory / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    with temporary.open("x", encoding="utf-8") as artifact:
+        artifact.write(content)
+        artifact.flush()
+        os.fsync(artifact.fileno())
+    os.replace(temporary, path)
+    try:
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise OSError(f"Artifact verification failed: {path}")
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def agent_artifact_directory(agent_id: str) -> Path:
+    return db_path().parent / "agent_logs" / agent_id
+
+
+def save_agent_transcript(agent: sqlite3.Row) -> Path:
+    result = tmux("capture-pane", "-t", agent["pane_id"], "-p", "-J", "-S", "-")
+    if result.returncode != 0:
+        raise OSError(f"Could not capture transcript for {agent['id']}: {result.stderr.strip()}")
+    return write_verified_artifact(
+        agent_artifact_directory(agent["id"]), "transcript", "log", result.stdout
+    )
+
+
+def handoff_document(agent: sqlite3.Row, handoff: str, tasks: list, unavailable: str = "") -> str:
+    lines = [
+        f"# Handoff: {agent['id']}", "",
+        f"Recorded: {iso(now())}",
+        f"Name: {agent['name'] or '-'}",
+        f"Role: {agent['role'] or '-'}",
+        f"Project: {agent['project'] or '-'}",
+        f"Target: {agent['target']}",
+        f"Working directory: {agent['working_directory'] or '-'}", "",
+        "## Summary", "", handoff or "No active work required a handoff summary.", "",
+    ]
+    if unavailable:
+        lines.extend(["## Transcript", "", unavailable, ""])
+    lines.extend(["## Active tasks", ""])
+    if not tasks:
+        lines.append("None.")
+    for task in tasks:
+        lines.extend([
+            f"### task-{task['id']}: {task['title']} [{task['status']}]", "",
+            f"Spec: {task['spec']}", "",
+            f"Acceptance: {task['acceptance_criteria']}", "",
+            f"Branch: {task['branch'] or '-'}  Worktree: {task['worktree'] or '-'}", "",
+            f"Previous handoff: {task['handoff_summary'] or '-'}", "",
+        ])
+    return "\n".join(lines)
+
+
+def persist_agent_artifacts(agent_id: str, transcript: Optional[Path], handoff: Optional[Path]) -> None:
+    conn = get_db()
+    try:
+        conn.execute(
+            "UPDATE agents SET transcript_path = ?, handoff_path = ?, updated_at = ? WHERE id = ?",
+            (
+                str(transcript) if transcript else None,
+                str(handoff) if handoff else None,
+                iso(now()), agent_id,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def wait_for_agent_ready(
+    pane_id: str, timeout_seconds: int, ready_pattern: str,
+    baseline_output: str = "", launch_command: str = "",
+) -> Tuple[Optional[dict], str]:
+    """Require a non-shell process and a new, version-tolerant ready marker."""
+    try:
+        pattern = re.compile(ready_pattern)
+    except re.error as exc:
+        return None, f"invalid ready pattern: {exc}"
+
+    def ready_markers(output: str) -> int:
+        if launch_command:
+            output = output.replace(launch_command, "")
+        return len(list(pattern.finditer(output)))
+
+    baseline_count = ready_markers(baseline_output)
+    deadline = time.monotonic() + timeout_seconds
+    saw_process = False
+    last_error = "ready marker was not observed"
+    while True:
+        info = inspect_tmux_target(pane_id)
+        if info is None:
+            return None, "pane disappeared while waiting for ready state"
+        status = agent_process_status(info)
+        if status == "dead":
+            return None, "pane died before becoming ready"
+        if status == "running":
+            saw_process = True
+            output = capture_agent_output(pane_id) or ""
+            if ready_markers(output) > baseline_count:
+                return info, ""
+        elif saw_process:
+            return None, "agent process exited before becoming ready"
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    return None, f"agent was not ready within {timeout_seconds} seconds: {last_error}"
+
+
+def wait_for_agent_shell(pane_id: str, timeout_seconds: int = 5) -> Optional[dict]:
+    """Let prompt startup commands finish before typing into a newly created shell."""
+    deadline = time.monotonic() + timeout_seconds
+    info = None
+    while True:
+        info = inspect_tmux_target(pane_id)
+        if info is None or agent_process_status(info) != "running":
+            return info
+        if time.monotonic() >= deadline:
+            return info
+        time.sleep(0.05)
+
+
+def launch_agent_process(info: dict, command: str, working_directory: str) -> dict:
+    status = agent_process_status(info)
+    if status == "running":
+        raise ValueError(
+            f"a process is already running ({info['command']}); refusing a duplicate launch"
+        )
+    if status == "dead":
+        respawned = tmux(
+            "respawn-pane", "-k", "-t", info["pane_id"], "-c", working_directory
+        )
+        if respawned.returncode != 0:
+            raise ValueError(f"could not respawn pane: {respawned.stderr.strip()}")
+        refreshed = wait_for_agent_shell(info["pane_id"])
+        if refreshed is None:
+            raise ValueError("respawned pane could not be inspected")
+        info = refreshed
+    typed = tmux("send-keys", "-t", info["pane_id"], "-l", command)
+    if typed.returncode != 0:
+        raise ValueError(f"could not type launch command: {typed.stderr.strip()}")
+    submitted = tmux("send-keys", "-t", info["pane_id"], "Enter")
+    if submitted.returncode != 0:
+        raise ValueError(f"could not submit launch command: {submitted.stderr.strip()}")
+    return info
+
+
+def mark_lifecycle_failure(agent_id: str, error: str, operation_token: str) -> None:
+    conn = get_db()
+    try:
+        updated = conn.execute(
+            """UPDATE agents SET lifecycle_state = 'degraded', last_error = ?,
+               restart_token = NULL, restart_claimed_at = NULL, updated_at = ?
+               WHERE id = ? AND lifecycle_state = 'deploying' AND restart_token = ?""",
+            (error, iso(now()), agent_id, operation_token),
+        )
+        conn.commit()
+        if updated.rowcount != 1:
+            return
+        agent = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+    finally:
+        conn.close()
+    try:
+        transcript = save_agent_transcript(agent)
+        persist_agent_artifacts(agent_id, transcript, None)
+    except OSError as transcript_error:
+        print(f"Warning: could not save failure transcript: {transcript_error}", file=sys.stderr)
+
+
+def cmd_deploy_agent(args) -> int:
+    name = args.name.strip()
+    command = args.command.strip()
+    if not name or not command or "\n" in command or "\r" in command:
+        print("Error: --name and a single-line --command are required.", file=sys.stderr)
+        return 1
+    working_directory = Path(args.cwd).expanduser().resolve()
+    if not working_directory.is_dir():
+        print(f"Error: working directory does not exist: {working_directory}", file=sys.stderr)
+        return 1
+    try:
+        re.compile(args.ready_pattern)
+    except re.error as exc:
+        print(f"Error: invalid --ready-pattern: {exc}", file=sys.stderr)
+        return 1
+
+    sessions = tmux("list-sessions", "-F", "#{session_name}")
+    if sessions.returncode != 0 or args.session not in sessions.stdout.splitlines():
+        print(f"Error: tmux session '{args.session}' does not exist.", file=sys.stderr)
+        return 1
+    windows = tmux("list-windows", "-t", args.session, "-F", "#{window_name}")
+    if windows.returncode != 0:
+        print(f"Error: could not inspect target session: {windows.stderr.strip()}", file=sys.stderr)
+        return 1
+    if name in windows.stdout.splitlines():
+        print(f"Error: window '{name}' already exists in {args.session}.", file=sys.stderr)
+        return 1
+    conn = get_db()
+    try:
+        duplicate = conn.execute(
+            "SELECT id FROM agents WHERE name = ? AND lifecycle_state != 'retired'",
+            (name,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if duplicate:
+        print(f"Error: active registered agent name '{name}' is already used by {duplicate['id']}.", file=sys.stderr)
+        return 1
+
+    created = tmux(
+        "new-window", "-d", "-t", args.session, "-n", name,
+        "-c", str(working_directory), "-P", "-F", "#{pane_id}",
+    )
+    if created.returncode != 0 or not created.stdout.strip():
+        print(f"Error: could not create agent window: {created.stderr.strip()}", file=sys.stderr)
+        return 1
+    pane_id = created.stdout.strip().splitlines()[0]
+    named_windows = tmux("list-windows", "-t", args.session, "-F", "#{window_name}")
+    matches = [] if named_windows.returncode != 0 else [
+        line for line in named_windows.stdout.splitlines() if line == name
+    ]
+    if named_windows.returncode != 0 or len(matches) != 1:
+        tmux("kill-pane", "-t", pane_id)
+        print("Error: duplicate agent window was detected; created pane was removed.", file=sys.stderr)
+        return 1
+    agent_id = None
+    try:
+        registered = cmd_register_agent(argparse.Namespace(
+            target=pane_id, name=name, role=args.role, project=args.project, kind="agent"
+        ))
+        if registered != 0:
+            raise ValueError("agent registration failed")
+        conn = get_db()
+        try:
+            agent = conn.execute("SELECT * FROM agents WHERE pane_id = ?", (pane_id,)).fetchone()
+            agent_id = agent["id"]
+            deployment_token = uuid.uuid4().hex
+            started = iso(now())
+            conn.execute(
+                """UPDATE agents SET lifecycle_state = 'deploying', working_directory = ?,
+                   launch_command = ?, ready_pattern = ?, ready_timeout_seconds = ?,
+                   restart_policy = ?, max_restarts = ?, started_at = ?, ready_at = NULL,
+                   stopped_at = NULL, last_error = NULL, restart_token = ?,
+                   restart_claimed_at = ? WHERE id = ?""",
+                (
+                    str(working_directory), command, args.ready_pattern, args.ready_timeout,
+                    args.restart, args.max_restarts, started, deployment_token, started, agent_id,
+                ),
+            )
+            conn.commit()
+            info = wait_for_agent_shell(pane_id)
+            if info is None:
+                raise ValueError("new agent pane disappeared")
+            launch_baseline = capture_agent_output(pane_id) or ""
+            launch_agent_process(info, command, str(working_directory))
+        finally:
+            conn.close()
+
+        info, error = wait_for_agent_ready(
+            pane_id, args.ready_timeout, args.ready_pattern, launch_baseline, command
+        )
+        if info is None:
+            raise ValueError(error)
+        conn = get_db()
+        try:
+            agent = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+            ready_at = iso(now())
+            finished = conn.execute(
+                """UPDATE agents SET lifecycle_state = 'ready', ready_at = ?, started_at = ?,
+                   process_command = ?, process_status = 'running', last_error = NULL,
+                   restart_token = NULL, restart_claimed_at = NULL, updated_at = ?
+                   WHERE id = ? AND lifecycle_state = 'deploying' AND restart_token = ?""",
+                (ready_at, ready_at, info["command"], ready_at, agent_id, deployment_token),
+            )
+            if finished.rowcount != 1:
+                conn.rollback()
+                raise ValueError("lifecycle changed during deployment")
+            conn.commit()
+            sync_agent(conn, conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone())
+            conn.commit()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        if agent_id is None:
+            tmux("kill-pane", "-t", pane_id)
+        else:
+            mark_lifecycle_failure(agent_id, str(exc), deployment_token)
+        print(f"Error: agent deployment failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Deployed {agent_id}: target={info['target']} pane={pane_id} cwd={working_directory}")
+    if args.briefing:
+        conn = get_db()
+        try:
+            delivered = send_message(conn, agent_id, args.briefing)
+        finally:
+            conn.close()
+        if not delivered.verified:
+            print(f"Error: agent is ready but briefing was {delivered.status}: {delivered.error}", file=sys.stderr)
+            return 1
+    if args.task:
+        return cmd_assign_task(argparse.Namespace(
+            id=args.task, agent=agent_id, handoff=args.handoff, send=True
+        ))
+    return 0
+
+
+def active_agent_tasks(conn, agent_id: str) -> list:
+    return conn.execute(
+        """SELECT * FROM tasks WHERE agent_id = ?
+           AND status IN ('assigned', 'ack', 'in-progress', 'review') ORDER BY id""",
+        (agent_id,),
+    ).fetchall()
+
+
+def record_retirement_failure(agent_id: str, error: str, stopped: bool) -> None:
+    conn = get_db()
+    try:
+        conn.execute(
+            """UPDATE agents SET lifecycle_state = CASE WHEN ? THEN 'degraded' ELSE lifecycle_state END,
+               process_status = CASE WHEN ? THEN 'stopped' ELSE process_status END,
+               last_error = ?, updated_at = ? WHERE id = ? AND lifecycle_state != 'retired'""",
+            (stopped, stopped, error, iso(now()), agent_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def cmd_retire_agent(args) -> int:
+    conn = get_db()
+    try:
+        agent = find_agent(conn, args.agent)
+        if agent is None:
+            print(f"Error: unknown agent '{args.agent}'.", file=sys.stderr)
+            return 1
+        if agent["lifecycle_state"] == "retired":
+            if not args.keep_window and inspect_tmux_target(agent["pane_id"]) is not None:
+                closed = tmux("kill-pane", "-t", agent["pane_id"])
+                if closed.returncode != 0:
+                    print(f"Error: retired agent pane still could not be closed: {closed.stderr.strip()}", file=sys.stderr)
+                    return 1
+            print(f"Agent {agent['id']} is already retired.")
+            return 0
+        destination = find_agent(conn, args.reassign_to) if args.reassign_to else None
+        if args.reassign_to and destination is None:
+            print(f"Error: unknown destination agent '{args.reassign_to}'.", file=sys.stderr)
+            return 1
+        if destination and (destination["id"] == agent["id"] or destination["lifecycle_state"] == "retired"):
+            print("Error: destination must be a different, non-retired agent.", file=sys.stderr)
+            return 1
+        info, _acks, sync_error = sync_agent(conn, agent)
+        conn.commit()
+        agent = conn.execute("SELECT * FROM agents WHERE id = ?", (agent["id"],)).fetchone()
+        if info is None and not args.force:
+            print(f"Error: {sync_error}; use --force to retire without a live transcript.", file=sys.stderr)
+            return 1
+        if destination:
+            destination_info, _acks, destination_error = sync_agent(conn, destination)
+            conn.commit()
+            destination = conn.execute("SELECT * FROM agents WHERE id = ?", (destination["id"],)).fetchone()
+            if destination_info is None or agent_process_status(destination_info) != "running":
+                print(f"Error: destination agent is not running: {destination_error or 'shell/dead pane'}", file=sys.stderr)
+                return 1
+        tasks = active_agent_tasks(conn, agent["id"])
+        if tasks and not args.handoff.strip():
+            print("Error: --handoff is required when active tasks are retired or reassigned.", file=sys.stderr)
+            return 1
+        if tasks and args.keep_window:
+            print("Error: --keep-window is allowed only when the agent has no active tasks.", file=sys.stderr)
+            return 1
+    finally:
+        conn.close()
+
+    unavailable = f"Transcript unavailable: {sync_error}" if info is None else ""
+    try:
+        if info is None:
+            transcript = write_verified_artifact(
+                agent_artifact_directory(agent["id"]), "transcript", "log",
+                unavailable + "\n",
+            )
+        else:
+            transcript = save_agent_transcript(agent)
+        document = handoff_document(agent, args.handoff.strip(), tasks, unavailable)
+        handoff_path = write_verified_artifact(
+            agent_artifact_directory(agent["id"]), "handoff", "md", document
+        )
+    except OSError as exc:
+        print(f"Error: refusing to retire before artifacts are saved: {exc}", file=sys.stderr)
+        return 1
+
+    if destination:
+        conn = get_db()
+        try:
+            destination_info, _acks, destination_error = sync_agent(conn, destination)
+            conn.commit()
+            destination = conn.execute(
+                "SELECT * FROM agents WHERE id = ?", (destination["id"],)
+            ).fetchone()
+        finally:
+            conn.close()
+        if destination_info is None or agent_process_status(destination_info) != "running":
+            print(f"Error: destination became unavailable before retirement: {destination_error or 'shell/dead pane'}", file=sys.stderr)
+            return 1
+    destination_output = capture_agent_output(destination["pane_id"]) if destination else None
+    destination_ack_counts = ack_counts(destination_output or "")
+
+    if not args.keep_window and info is not None:
+        closed = tmux("kill-pane", "-t", agent["pane_id"])
+        if closed.returncode != 0:
+            error = f"source pane could not be closed; work was not resolved: {closed.stderr.strip()}"
+            record_retirement_failure(agent["id"], error, False)
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
+    source_stopped = not args.keep_window
+    workers_to_stop, reassigned = [], []
+    conn = get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT * FROM agents WHERE id = ?", (agent["id"],)).fetchone()
+        if current["lifecycle_state"] == "retired":
+            conn.rollback()
+            print("Agent was concurrently retired; artifacts were preserved.")
+            return 0
+        if destination:
+            current_destination = conn.execute(
+                "SELECT * FROM agents WHERE id = ?", (destination["id"],)
+            ).fetchone()
+            if (
+                current_destination is None
+                or current_destination["lifecycle_state"] == "retired"
+                or current_destination["process_status"] != "running"
+            ):
+                conn.rollback()
+                error = "destination was retired or stopped before reassignment; source work was not moved"
+                record_retirement_failure(agent["id"], error, source_stopped)
+                print(f"Error: {error}", file=sys.stderr)
+                return 1
+            destination = current_destination
+        tasks = active_agent_tasks(conn, agent["id"])
+        if tasks and (not args.handoff.strip() or args.keep_window):
+            conn.rollback()
+            error = "active tasks changed during retirement; supply --handoff and do not use --keep-window"
+            record_retirement_failure(agent["id"], error, source_stopped)
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
+        schedules = conn.execute(
+            "SELECT * FROM schedules WHERE agent_id = ? AND status IN ('pending', 'firing')",
+            (agent["id"],),
+        ).fetchall()
+        if destination:
+            replaced = conn.execute(
+                "SELECT * FROM schedules WHERE agent_id = ? AND status = 'pending'",
+                (destination["id"],),
+            ).fetchall()
+            for row in replaced:
+                conn.execute(
+                    """UPDATE schedules SET status = 'cancelled', pid = NULL, worker_token = NULL,
+                       claim_token = NULL, claimed_at = NULL WHERE id = ?""",
+                    (row["id"],),
+                )
+            workers_to_stop.extend(replaced)
+        for row in schedules:
+            if destination and row["status"] == "pending":
+                conn.execute(
+                    "UPDATE schedules SET agent_id = ?, target = ? WHERE id = ?",
+                    (destination["id"], destination["target"], row["id"]),
+                )
+            else:
+                conn.execute(
+                    """UPDATE schedules SET status = 'cancelled', pid = NULL, worker_token = NULL,
+                       claim_token = NULL, claimed_at = NULL WHERE id = ?""",
+                    (row["id"],),
+                )
+                if row["status"] == "pending":
+                    workers_to_stop.append(row)
+        for task in tasks:
+            if destination:
+                conn.execute(
+                    """UPDATE tasks SET agent_id = ?, status = 'assigned', assigned_at = ?, updated_at = ?,
+                       ack_at = NULL, handoff_summary = ?, ack_baseline_count = ? WHERE id = ?""",
+                    (
+                        destination["id"], iso(now()), iso(now()), args.handoff.strip(),
+                        destination_ack_counts.get(task["id"], 0), task["id"],
+                    ),
+                )
+                add_task_event(
+                    conn, task["id"], destination["id"], "reassigned", task["status"],
+                    "assigned", args.handoff.strip(),
+                )
+                reassigned.append(task["id"])
+            else:
+                conn.execute(
+                    """UPDATE tasks SET status = 'failed', updated_at = ?, handoff_summary = ?
+                       WHERE id = ?""",
+                    (iso(now()), args.handoff.strip(), task["id"]),
+                )
+                add_task_event(
+                    conn, task["id"], agent["id"], "status", task["status"], "failed",
+                    "Agent retired; handoff saved",
+                )
+        stopped = iso(now())
+        conn.execute(
+            """UPDATE agents SET lifecycle_state = 'retired', stopped_at = ?, updated_at = ?,
+               process_status = ?, transcript_path = ?, handoff_path = ?,
+               restart_policy = 'never', restart_token = NULL, restart_claimed_at = NULL,
+               last_error = NULL WHERE id = ?""",
+            (
+                stopped, stopped, "stopped" if source_stopped else agent["process_status"],
+                str(transcript), str(handoff_path), agent["id"],
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    for row in workers_to_stop:
+        stop_worker(row)
+    print(f"Retired {agent['id']}; transcript={transcript} handoff={handoff_path}")
+    delivery_failed = False
+    for task_id in reassigned:
+        if not deliver_task_assignment(task_id):
+            delivery_failed = True
+    return 1 if delivery_failed else 0
+
+
+def restart_registered_agent(
+    selector: str, timeout_seconds: Optional[int] = None, reset: bool = False
+) -> Tuple[str, str]:
+    conn = get_db()
+    try:
+        agent = find_agent(conn, selector)
+        if agent is None:
+            return "failed", f"unknown agent '{selector}'"
+        if agent["lifecycle_state"] == "retired":
+            return "failed", "retired agents cannot be restarted"
+        if not agent["launch_command"] or not agent["working_directory"]:
+            return "failed", "agent has no lifecycle launch metadata"
+        if (
+            agent["lifecycle_state"] == "deploying" and agent["restart_claimed_at"]
+            and parse_timestamp(agent["restart_claimed_at"])
+            > now() - timedelta(seconds=AGENT_RESTART_LEASE_SECONDS)
+        ):
+            return "active", "deployment is already in progress"
+        info, _acks, error = sync_agent(conn, agent)
+        if reset:
+            conn.execute("UPDATE agents SET restart_attempts = 0 WHERE id = ?", (agent["id"],))
+        conn.commit()
+        agent = conn.execute("SELECT * FROM agents WHERE id = ?", (agent["id"],)).fetchone()
+        if info is None:
+            return "failed", f"stable pane/window is unavailable: {error}; no replacement window was created"
+        resume_token = None
+        if agent_process_status(info) == "running":
+            if (
+                agent["lifecycle_state"] == "restarting" and agent["restart_token"]
+                and agent["restart_claimed_at"]
+                and parse_timestamp(agent["restart_claimed_at"])
+                <= now() - timedelta(seconds=AGENT_RESTART_LEASE_SECONDS)
+            ):
+                resume_token = agent["restart_token"]
+            else:
+                return "active", "agent process is already running"
+        if resume_token is None and agent["restart_attempts"] >= agent["max_restarts"]:
+            return "failed", f"restart limit reached ({agent['max_restarts']}); use restart-agent --reset"
+        timeout = timeout_seconds or agent["ready_timeout_seconds"]
+    finally:
+        conn.close()
+
+    token = resume_token or uuid.uuid4().hex
+    claimed_at = now()
+    conn = get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT * FROM agents WHERE id = ?", (agent["id"],)).fetchone()
+        if current["lifecycle_state"] == "retired":
+            conn.rollback()
+            return "failed", "agent was retired concurrently"
+        if resume_token is not None:
+            if current["restart_token"] != token:
+                conn.rollback()
+                return "active", "stale restart was already recovered"
+            claimed = conn.execute(
+                """UPDATE agents SET restart_claimed_at = ?, last_error = NULL, updated_at = ?
+                   WHERE id = ? AND restart_token = ? AND lifecycle_state = 'restarting'""",
+                (iso(claimed_at), iso(claimed_at), agent["id"], token),
+            )
+        else:
+            if current["lifecycle_state"] == "restarting" and current["restart_claimed_at"]:
+                if parse_timestamp(current["restart_claimed_at"]) > claimed_at - timedelta(seconds=AGENT_RESTART_LEASE_SECONDS):
+                    conn.rollback()
+                    return "active", "restart is already in progress"
+            if current["restart_attempts"] >= current["max_restarts"]:
+                conn.rollback()
+                return "failed", f"restart limit reached ({current['max_restarts']})"
+            claimed = conn.execute(
+                """UPDATE agents SET lifecycle_state = 'restarting', restart_token = ?,
+                   restart_claimed_at = ?, restart_attempts = restart_attempts + 1,
+                   last_error = NULL, updated_at = ? WHERE id = ? AND lifecycle_state != 'retired'""",
+                (token, iso(claimed_at), iso(claimed_at), agent["id"]),
+            )
+        if claimed.rowcount != 1:
+            conn.rollback()
+            return "active", "agent changed concurrently"
+        conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        info = inspect_tmux_target(agent["pane_id"]) or inspect_tmux_target(agent["window_id"])
+        if info is None:
+            raise ValueError("stable pane/window disappeared; no replacement window was created")
+        launch_baseline = ""
+        if agent_process_status(info) != "running":
+            launch_baseline = capture_agent_output(info["pane_id"]) or ""
+            launch_agent_process(info, agent["launch_command"], agent["working_directory"])
+        ready_info, error = wait_for_agent_ready(
+            info["pane_id"], timeout, agent["ready_pattern"] or DEFAULT_READY_PATTERN,
+            launch_baseline, agent["launch_command"],
+        )
+        if ready_info is None:
+            raise ValueError(error)
+        ready_at = iso(now())
+        conn = get_db()
+        try:
+            finished = conn.execute(
+                """UPDATE agents SET lifecycle_state = 'ready', ready_at = ?, started_at = ?,
+                   process_command = ?, process_status = 'running', restart_token = NULL,
+                   restart_claimed_at = NULL, last_error = NULL, output_hash = NULL,
+                   last_observed_output_at = NULL, updated_at = ? WHERE id = ? AND restart_token = ?""",
+                (ready_at, ready_at, ready_info["command"], ready_at, agent["id"], token),
+            )
+            if finished.rowcount != 1:
+                conn.rollback()
+                return "failed", "lifecycle changed during restart"
+            conn.commit()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        conn = get_db()
+        try:
+            conn.execute(
+                """UPDATE agents SET lifecycle_state = 'degraded', last_error = ?,
+                   restart_token = NULL, restart_claimed_at = NULL, updated_at = ?
+                   WHERE id = ? AND restart_token = ?""",
+                (str(exc), iso(now()), agent["id"], token),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return "failed", str(exc)
+
+    conn = get_db()
+    try:
+        tasks = active_agent_tasks(conn, agent["id"])
+        if tasks and resume_token is None:
+            labels = ", ".join(f"task-{task['id']}" for task in tasks)
+            message = (
+                f"The agent process was restarted in the same pane. Resume active work: {labels}. "
+                f"Inspect saved specs with python3 {SELF} show-task <task-id>; do not repeat completed work."
+            )
+            delivered = send_message(conn, agent["id"], message)
+            if not delivered.verified:
+                return "failed", f"agent restarted but recovery briefing was {delivered.status}: {delivered.error}"
+    finally:
+        conn.close()
+    if resume_token is not None:
+        return "active", "stale restart claim completed without another launch"
+    return "restarted", f"agent restarted in pane {ready_info['pane_id']}"
+
+
+def cmd_restart_agent(args) -> int:
+    status, detail = restart_registered_agent(args.agent, args.ready_timeout, args.reset)
+    print(f"{args.agent}: {status}: {detail}")
+    return 0 if status in ("active", "restarted") else 1
+
+
+def recover_agents() -> Tuple[int, int, int]:
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            """SELECT * FROM agents WHERE restart_policy = 'on-failure'
+               AND lifecycle_state IN ('ready', 'degraded', 'restarting') ORDER BY id"""
+        ).fetchall()
+    finally:
+        conn.close()
+    restarted, active, failures = 0, 0, 0
+    for row in rows:
+        conn = get_db()
+        try:
+            current = conn.execute("SELECT * FROM agents WHERE id = ?", (row["id"],)).fetchone()
+            if current["lifecycle_state"] == "restarting" and current["restart_claimed_at"]:
+                if parse_timestamp(current["restart_claimed_at"]) > now() - timedelta(seconds=AGENT_RESTART_LEASE_SECONDS):
+                    active += 1
+                    continue
+            info, _acks, _error = sync_agent(conn, current)
+            conn.commit()
+            current = conn.execute("SELECT * FROM agents WHERE id = ?", (row["id"],)).fetchone()
+            if (
+                info is not None and agent_process_status(info) == "running"
+                and current["lifecycle_state"] != "restarting"
+            ):
+                active += 1
+                continue
+            if current["lifecycle_state"] not in ("ready", "degraded", "restarting"):
+                continue
+            if (
+                current["lifecycle_state"] != "restarting"
+                and current["restart_attempts"] >= current["max_restarts"]
+            ):
+                failures += 1
+                print(f"Agent {row['id']}: restart limit reached", file=sys.stderr)
+                continue
+        finally:
+            conn.close()
+        status, detail = restart_registered_agent(row["id"])
+        if status == "restarted":
+            restarted += 1
+            print(f"Restarted agent {row['id']}: {detail}")
+        elif status == "active":
+            active += 1
+        else:
+            failures += 1
+            print(f"Agent {row['id']} restart failed: {detail}", file=sys.stderr)
+    return restarted, active, failures
+
+
 # --- monitoring ---------------------------------------------------------------
 
 
 def cmd_health(_args) -> int:
     conn = get_db()
     try:
-        for agent in conn.execute("SELECT * FROM agents").fetchall():
+        for agent in conn.execute("SELECT * FROM agents WHERE lifecycle_state != 'retired'").fetchall():
             sync_agent(conn, agent)
             conn.commit()  # do not carry a write transaction into the next capture
         registered = {
-            row["target"]: row for row in conn.execute("SELECT * FROM agents").fetchall()
+            row["target"]: row for row in conn.execute(
+                "SELECT * FROM agents WHERE lifecycle_state != 'retired'"
+            ).fetchall()
         }
         heartbeats = {row["target"]: row for row in conn.execute("SELECT * FROM heartbeats")}
         stale_after = timedelta(minutes=HEARTBEAT_STALE_MINUTES)
@@ -1893,6 +2732,36 @@ def main() -> int:
     p = sub.add_parser("sync-agents", help="refresh stable targets, output activity, and ACKs")
     p.add_argument("agent", nargs="?")
     p.set_defaults(func=cmd_sync_agents)
+
+    p = sub.add_parser("deploy-agent", help="create, launch, and register a ready agent")
+    p.add_argument("session", help="existing tmux session")
+    p.add_argument("--name", required=True)
+    p.add_argument("--cwd", required=True)
+    p.add_argument("--role")
+    p.add_argument("--project")
+    p.add_argument("--command", default="claude", help="single-line agent launch command")
+    p.add_argument("--briefing", default="")
+    p.add_argument("--task", help="existing task to assign after ready")
+    p.add_argument("--handoff", default="")
+    p.add_argument("--ready-timeout", type=positive_int, default=DEFAULT_READY_TIMEOUT_SECONDS)
+    p.add_argument("--ready-pattern", default=DEFAULT_READY_PATTERN)
+    p.add_argument("--restart", choices=("never", "on-failure"), default="never")
+    p.add_argument("--max-restarts", type=positive_int, default=3)
+    p.set_defaults(func=cmd_deploy_agent)
+
+    p = sub.add_parser("restart-agent", help="restart a stopped agent in the same pane")
+    p.add_argument("agent")
+    p.add_argument("--ready-timeout", type=positive_int)
+    p.add_argument("--reset", action="store_true", help="reset the restart-attempt budget")
+    p.set_defaults(func=cmd_restart_agent)
+
+    p = sub.add_parser("retire-agent", help="save handoff/transcript and retire an agent")
+    p.add_argument("agent")
+    p.add_argument("--handoff", default="")
+    p.add_argument("--reassign-to")
+    p.add_argument("--keep-window", action="store_true")
+    p.add_argument("--force", action="store_true", help="retire even if the pane is missing")
+    p.set_defaults(func=cmd_retire_agent)
 
     p = sub.add_parser("create-task", help="create a persistent task")
     p.add_argument("title")

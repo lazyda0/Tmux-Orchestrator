@@ -57,7 +57,7 @@ class RegistryTestCase(TemporaryDatabaseTestCase):
         return rc, row
 
 
-class SchemaV2MigrationTests(TemporaryDatabaseTestCase):
+class SchemaMigrationTests(TemporaryDatabaseTestCase):
     def test_version_one_database_gains_registry_without_losing_history(self):
         conn = sqlite3.connect(self.db_file)
         conn.executescript(
@@ -86,7 +86,10 @@ class SchemaV2MigrationTests(TemporaryDatabaseTestCase):
 
         migrated = orchestrator.get_db()
         try:
-            self.assertEqual(2, migrated.execute("PRAGMA user_version").fetchone()[0])
+            self.assertEqual(
+                orchestrator.SCHEMA_VERSION,
+                migrated.execute("PRAGMA user_version").fetchone()[0],
+            )
             schedule = migrated.execute("SELECT * FROM schedules").fetchone()
             message = migrated.execute("SELECT * FROM messages").fetchone()
             self.assertEqual("retain schedule", schedule["note"])
